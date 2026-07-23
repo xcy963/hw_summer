@@ -9,6 +9,7 @@
 #include <algorithm>
 
 #include "../op_kernel/qmm_custom_tiling.h"
+#include "../op_kernel/tiling_key_qmm_custom.h"
 
 // MultiCoreMatmulTiling、CubeFormat 等 Matmul tiling 类型位于此命名空间。
 using namespace matmul_tiling;
@@ -98,6 +99,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     tiling->ubSize = ubSize;
     // 显式设置启动核数；遗漏该设置时运行时不会保证 kernel 与 tiling 一致。
     context->SetBlockDim(tiling->coreNum);
+    ASCENDC_TPL_SEL_PARAM(context, static_cast<uint32_t>(ge::DT_INT8));
 
     size_t *workspace = context->GetWorkspaceSizes(1);
     if (workspace == nullptr) {

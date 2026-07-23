@@ -5,9 +5,13 @@
  * GM 是全局内存，UB 是每个 AI Core 私有的高速片上缓存。
  */
 #include "kernel_operator.h"
+#if !defined(SPLIT_CORE_VEC)
+#define ASCENDC_CUBE_ONLY
+#endif
 #include "lib/matmul_intf.h"
 
 #include "qmm_custom_tiling.h"
+#include "tiling_key_qmm_custom.h"
 
 // Matmul、MatmulType、CubeFormat 等高阶 API 名称在此命名空间中。
 using namespace matmul;
@@ -173,7 +177,8 @@ public:
     QmmCustomTilingData tiling;
 };
 
-extern "C" __global__ __aicore__ void qmm_custom(GM_ADDR x1, GM_ADDR x2, GM_ADDR scale,
+template <typename DT_X1>
+__global__ __aicore__ void qmm_custom(GM_ADDR x1, GM_ADDR x2, GM_ADDR scale,
     GM_ADDR pertoken_scale, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
 {
     // 登记并读取 Host 写入的 tiling；没有它，Kernel 不知道 M/N/K 和分块方案。
@@ -194,4 +199,5 @@ extern "C" __global__ __aicore__ void qmm_custom(GM_ADDR x1, GM_ADDR x2, GM_ADDR
         }
     }
     op.Dequantize(cubePipe);
+    cubePipe.Destroy();
 }
