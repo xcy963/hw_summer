@@ -38,12 +38,9 @@ public:
         // 如何解释它，长度字段仍填写逻辑 K*N。
         b.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(x2), t.k * t.n);
         scaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(scale), t.n);
-        tokenGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(perToken), t.m);
         if (t.hasPerTokenScale != 0) {
-            // workspace 的开头保留给 Matmul 库。此前中间 C 从 workspace[0]
-            // 写入，会破坏 KFC 的内部控制数据，因而多数 per-token 用例失败。
-            auto intermediate = reinterpret_cast<__gm__ int32_t *>(
-                workspace + t.systemWorkspaceSize);
+            tokenGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(perToken), t.m);
+            auto intermediate = reinterpret_cast<__gm__ int32_t *>(GetUserWorkspace(workspace));
             c.SetGlobalBuffer(intermediate, t.m * t.n);
             outBf16.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(y), t.m * t.n);
         } else {
@@ -53,60 +50,119 @@ public:
 
     __aicore__ void RunMatmul()
     {
-        // 绑定输入并让 Cube 一次完成本核负责的所有 Matmul 分块。
-        matmul.SetTensorA(a);
-        matmul.SetTensorB(b);
-        matmul.IterateAll(c);
+        if ASCEND_IS_AIV {
+            return;
+        }
+        uint32_t mStart;
+        uint32_t nStart;
+        uint32_t rows;
+        uint32_t cols;
+        GetCoreRange(GetBlockIdx(), mStart, nStart, rows, cols);
+        if (rows == 0 || cols == 0) {
+            matmul.End();
+            return;
+        }
+        matmul.SetOrgShape(tiling.m, tiling.n, tiling.k);
+        matmul.SetSingleShape(rows, cols, tiling.k);
+        matmul.SetTensorA(a[mStart * tiling.k], false);
+        // FRACTAL_NZ 中每个 32 列块连续存放；题目 K 始终按 16 对齐。
+        matmul.SetTensorB(b[nStart * tiling.k], false);
+        matmul.IterateAll(c[mStart * tiling.n + nStart]);
         matmul.End();
     }
 
-    __aicore__ void Dequantize()
+    __aicore__ void Dequantize(AscendC::TPipe &pipe)
     {
         // INT32 路径的结果已在 RunMatmul 直接写入 y，无需后处理。
         if (tiling.hasPerTokenScale == 0) return;
-        // 读取 Matmul 库确定的当前核计算区域。
-        const TCubeTiling &ct = tiling.cubeTilingData;
-        const uint32_t mBlocks = QmmCeilDiv(ct.M, ct.singleCoreM);
-        const uint32_t block = GetBlockIdx();
-        const uint32_t mStart = (block % mBlocks) * ct.singleCoreM;
-        const uint32_t nStart = (block / mBlocks) * ct.singleCoreN;
-        if (mStart >= tiling.m || nStart >= tiling.n) return;
-        const uint32_t rows = (mStart + ct.singleCoreM <= tiling.m) ?
-            ct.singleCoreM : tiling.m - mStart;
-        const uint32_t cols = (nStart + ct.singleCoreN <= tiling.n) ?
-            ct.singleCoreN : tiling.n - nStart;
+        // Vector 后处理只在 AIV 侧运行。AIC 若同时运行这里会与 AIV 重复写
+        // 输出，且可能在 Cube 写完中间结果前读取 workspace。
+        if ASCEND_IS_AIC {
+            return;
+        }
+        CrossCoreWaitFlag(0x8);
+        const uint32_t pairedAic = GetBlockIdx() / GetTaskRation();
+        uint32_t coreMStart;
+        uint32_t nStart;
+        uint32_t coreRows;
+        uint32_t cols;
+        GetCoreRange(pairedAic, coreMStart, nStart, coreRows, cols);
+        if (coreRows == 0 || cols == 0) return;
+        const uint32_t rowsPerAiv = QmmCeilDiv(coreRows, GetTaskRation());
+        const uint32_t mStart = coreMStart + GetSubBlockIdx() * rowsPerAiv;
+        const uint32_t coreMEnd = coreMStart + coreRows;
+        const uint32_t mEnd = (mStart + rowsPerAiv < coreMEnd) ?
+            mStart + rowsPerAiv : coreMEnd;
+        if (mStart >= mEnd) return;
 
-        // UB 每次最多处理 256 个连续通道，避免大 N 用例占满 UB。
-        constexpr uint32_t kVecTile = 256;
-        AscendC::TPipe pipe;
-        AscendC::TBuf<> intBuf, scaleBuf, fpBuf, bf16Buf;
-        pipe.InitBuffer(intBuf, kVecTile * sizeof(int32_t));
-        pipe.InitBuffer(scaleBuf, kVecTile * sizeof(float));
+        // 4096 个元素共使用约 56 KiB UB，能够显著减少大 N 下的搬运次数。
+        constexpr uint32_t kVecTile = 4096;
+        AscendC::TQue<AscendC::TPosition::VECIN, 1> intQueue, scaleQueue;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> fpBuf;
+        AscendC::TQue<AscendC::TPosition::VECOUT, 1> outQueue;
+        pipe.InitBuffer(intQueue, 1, kVecTile * sizeof(int32_t));
+        pipe.InitBuffer(scaleQueue, 1, kVecTile * sizeof(float));
         pipe.InitBuffer(fpBuf, kVecTile * sizeof(float));
-        pipe.InitBuffer(bf16Buf, kVecTile * sizeof(bfloat16_t));
-        auto intLocal = intBuf.Get<int32_t>(kVecTile);
-        auto scaleLocal = scaleBuf.Get<float>(kVecTile);
-        auto fpLocal = fpBuf.Get<float>(kVecTile);
-        auto bf16Local = bf16Buf.Get<bfloat16_t>(kVecTile);
-        // 遍历本核负责的行，再沿 N 方向以 256 元素切块。
-        for (uint32_t r = 0; r < rows; ++r) {
+        pipe.InitBuffer(outQueue, 1, kVecTile * sizeof(bfloat16_t));
+        for (uint32_t row = mStart; row < mEnd; ++row) {
             for (uint32_t col = 0; col < cols; col += kVecTile) {
                 const uint32_t count = (cols - col < kVecTile) ? cols - col : kVecTile;
-                const uint32_t offset = (mStart + r) * tiling.n + nStart + col;
-                // 从 GM 搬 C 和对应的 scale 到 UB。
+                const uint32_t offset = row * tiling.n + nStart + col;
+                auto intLocal = intQueue.AllocTensor<int32_t>();
+                auto scaleLocal = scaleQueue.AllocTensor<float>();
                 AscendC::DataCopy(scaleLocal, scaleGm[nStart + col], count);
                 AscendC::DataCopy(intLocal, c[offset], count);
-                // 精确对应公式：float(C) * scale[n] * pertoken_scale[m]。
+                scaleQueue.EnQue(scaleLocal);
+                intQueue.EnQue(intLocal);
+
+                scaleLocal = scaleQueue.DeQue<float>();
+                intLocal = intQueue.DeQue<int32_t>();
+                auto fpLocal = fpBuf.Get<float>();
+                auto bf16Local = outQueue.AllocTensor<bfloat16_t>();
                 AscendC::Cast(fpLocal, intLocal, AscendC::RoundMode::CAST_NONE, count);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Mul(fpLocal, fpLocal, scaleLocal, count);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(fpLocal, fpLocal, tokenGm.GetValue(mStart + r), count);
+                AscendC::Muls(fpLocal, fpLocal, tokenGm.GetValue(row), count);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Cast(bf16Local, fpLocal, AscendC::RoundMode::CAST_RINT, count);
+                outQueue.EnQue(bf16Local);
+                intQueue.FreeTensor(intLocal);
+                scaleQueue.FreeTensor(scaleLocal);
+                bf16Local = outQueue.DeQue<bfloat16_t>();
                 AscendC::DataCopy(outBf16[offset], bf16Local, count);
+                outQueue.FreeTensor(bf16Local);
             }
         }
+    }
+
+    __aicore__ void GetCoreRange(uint32_t coreIdx, uint32_t &mStart,
+                                  uint32_t &nStart, uint32_t &rows,
+                                  uint32_t &cols) const
+    {
+        const TCubeTiling &ct = tiling.cubeTilingData;
+        const uint32_t mBlocks = QmmCeilDiv(tiling.m, ct.singleCoreM);
+        const uint32_t nBlocks = QmmCeilDiv(tiling.n, ct.singleCoreN);
+        uint32_t mBlock;
+        uint32_t nBlock;
+        if (ct.iterateOrder == 0) {
+            mBlock = coreIdx % mBlocks;
+            nBlock = coreIdx / mBlocks;
+        } else {
+            mBlock = coreIdx / nBlocks;
+            nBlock = coreIdx % nBlocks;
+        }
+        mStart = mBlock * ct.singleCoreM;
+        nStart = nBlock * ct.singleCoreN;
+        if (mStart >= tiling.m || nStart >= tiling.n) {
+            rows = 0;
+            cols = 0;
+            return;
+        }
+        rows = (mStart + ct.singleCoreM <= tiling.m) ?
+            ct.singleCoreM : tiling.m - mStart;
+        cols = (nStart + ct.singleCoreN <= tiling.n) ?
+            ct.singleCoreN : tiling.n - nStart;
     }
 
     // GlobalTensor 是 GM 内存的“视图”，这里只保存地址/长度，不立刻搬运数据。
@@ -126,8 +182,16 @@ extern "C" __global__ __aicore__ void qmm_custom(GM_ADDR x1, GM_ADDR x2, GM_ADDR
     QmmCustomKernel op;
     // TPipe 管理 NPU 内部硬件流水线、UB 缓冲和同步。
     AscendC::TPipe cubePipe;
-    REGIST_MATMUL_OBJ(&cubePipe, GetSysWorkSpacePtr(), op.matmul, &tilingData.cubeTilingData);
+    if ASCEND_IS_AIC {
+        REGIST_MATMUL_OBJ(&cubePipe, GetSysWorkSpacePtr(), op.matmul,
+                          &tilingData.cubeTilingData);
+    }
     op.Init(x1, x2, scale, pertoken_scale, y, workspace, tilingData);
     op.RunMatmul();
-    op.Dequantize();
+    if (tilingData.hasPerTokenScale != 0) {
+        if ASCEND_IS_AIC {
+            CrossCoreSetFlag<0x2, PIPE_FIX>(0x8);
+        }
+    }
+    op.Dequantize(cubePipe);
 }

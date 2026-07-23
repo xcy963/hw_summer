@@ -6,6 +6,8 @@
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling/tiling_api.h"
 
+#include <algorithm>
+
 #include "../op_kernel/qmm_custom_tiling.h"
 
 // MultiCoreMatmulTiling、CubeFormat 等 Matmul tiling 类型位于此命名空间。
@@ -39,15 +41,35 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     }
 
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    // 当前版本使用单核作为正确性基线。多核时要精确计算 NZ 权重的物理偏移，
-    // 这属于后续性能优化工作。
-    const int32_t coreNum = 1;
+    const uint32_t coreLimit = platform.GetCoreNumAic();
+    if (coreLimit == 0) {
+        return ge::GRAPH_FAILED;
+    }
     uint64_t ubSize = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
 
     // 创建 CANN 提供的 Matmul 分块生成器。
+    const auto ceilDiv = [](uint32_t value, uint32_t divisor) -> uint32_t {
+        return (value + divisor - 1U) / divisor;
+    };
+    const auto alignUp = [&](uint32_t value, uint32_t alignment) -> uint32_t {
+        return ceilDiv(value, alignment) * alignment;
+    };
+    uint32_t mDim = 1;
+    uint32_t nDim = 1;
+    if (m64 <= 64) {
+        nDim = std::min(coreLimit, ceilDiv(static_cast<uint32_t>(n64), 256U));
+    } else {
+        mDim = std::min(4U, coreLimit);
+        nDim = std::min(5U, coreLimit / mDim);
+    }
+    const uint32_t singleM = alignUp(
+        ceilDiv(static_cast<uint32_t>(m64), mDim), 16U);
+    const uint32_t singleN = alignUp(
+        ceilDiv(static_cast<uint32_t>(n64), nDim), 32U);
+
     MultiCoreMatmulTiling cubeTiling(platform);
-    cubeTiling.SetDim(coreNum);
+    cubeTiling.SetDim(static_cast<int32_t>(mDim * nDim));
     cubeTiling.SetAType(TPosition::GM, CubeFormat::ND, DataType::DT_INT8);
     // B 在 GM 中就是 FRACTAL_NZ；该描述必须与 Kernel 的 MatmulType 一致，
     // 否则 tiling 会按 ND 计算物理偏移，导致大 N / 非对齐分块读错权重。
@@ -57,14 +79,6 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
                         static_cast<uint32_t>(k64));
     cubeTiling.SetOrgShape(static_cast<uint32_t>(m64), static_cast<uint32_t>(n64),
                            static_cast<uint32_t>(k64));
-    // Matmul tiling 对 INT8 的尾块要求 M 按 16、N 按 32 对齐。不能直接把
-    // 固定块写成 32x256：M=1、M=50 等场景会使 GetTiling 失败，进而导致
-    // aclnnQmmCustomGetWorkspaceSize 返回 561002。
-    const auto alignUp = [](uint32_t value, uint32_t alignment) -> uint32_t {
-        return ((value + alignment - 1U) / alignment) * alignment;
-    };
-    const uint32_t singleM = alignUp(static_cast<uint32_t>(m64), 16U);
-    const uint32_t singleN = alignUp(static_cast<uint32_t>(n64), 32U);
     cubeTiling.SetSingleShape(static_cast<int32_t>(singleM),
                                static_cast<int32_t>(singleN),
                                static_cast<int32_t>(k64));
@@ -80,14 +94,16 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     tiling->n = static_cast<uint32_t>(n64);
     tiling->k = static_cast<uint32_t>(k64);
     tiling->hasPerTokenScale = perToken == nullptr ? 0U : 1U;
-    tiling->coreNum = static_cast<uint32_t>(coreNum);
+    tiling->coreNum = tiling->cubeTilingData.usedCoreNum;
     tiling->ubSize = ubSize;
     // 显式设置启动核数；遗漏该设置时运行时不会保证 kernel 与 tiling 一致。
-    context->SetBlockDim(static_cast<uint32_t>(coreNum));
+    context->SetBlockDim(tiling->coreNum);
 
     size_t *workspace = context->GetWorkspaceSizes(1);
+    if (workspace == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
     const size_t systemWorkspace = static_cast<size_t>(platform.GetLibApiWorkSpaceSize());
-    tiling->systemWorkspaceSize = static_cast<uint64_t>(systemWorkspace);
     // BF16 路径先把 INT32 中间矩阵 C 写入 workspace，再由 Vector 读取它并
     // 乘两个 scale；INT32 路径直接写 y，所以不需要这块额外空间。
     const size_t intermediate = perToken == nullptr ? 0 :
@@ -115,10 +131,10 @@ static graphStatus InferShape(gert::InferShapeContext *context)
 
 static graphStatus InferDataType(gert::InferDataTypeContext *context)
 {
-    // 输出类型由调用方传入的 y 决定：无 optional 输入时应为 INT32，有时为
-    // BF16。不能从这里的 optional 声明类型判断它是否真实存在。
-    (void)context;
-    return GRAPH_SUCCESS;
+    const ge::DataType perTokenType = context->GetOptionalInputDataType(3);
+    const ge::DataType outputType = perTokenType == ge::DT_UNDEFINED ?
+        ge::DT_INT32 : ge::DT_BF16;
+    return context->SetOutputDataType(0, outputType);
 }
 }  // namespace ge
 

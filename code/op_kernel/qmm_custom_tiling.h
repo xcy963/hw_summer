@@ -14,10 +14,7 @@ struct QmmCustomTilingData {
     uint32_t n;                 // x2 的列数：输出通道数。
     uint32_t k;                 // 归约维度：x1 的列数/x2 的行数。
     uint32_t hasPerTokenScale;  // 1：BF16 反量化路径；0：直接输出 INT32。
-    uint32_t coreNum;           // 启动的 AI Core 数量；当前正确性版本为 1。
+    uint32_t coreNum;           // Matmul tiling 实际使用的 AI Core 数量。
     uint64_t ubSize;            // 单核 UB（片上高速缓存）大小，供记录和调试。
-    // workspace 起始部分由 Matmul 库的 KFC 协议使用。per-token 的 INT32
-    // 中间结果必须放在这段空间之后，不能与库内部通信缓冲重叠。
-    uint64_t systemWorkspaceSize;
     TCubeTiling cubeTilingData; // CANN Matmul 库生成的全部切分细节。
 };
