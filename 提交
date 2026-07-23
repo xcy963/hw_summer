@@ -1,0 +1,46 @@
+
+
+## 算子运行验证结果
+
+QmmCustom 支持两种模式：
+
+1. 未传入 pertoken_scale
+    - 输入：INT8 激活矩阵、FRACTAL_NZ 权重矩阵
+    - 输出：INT32 矩阵乘结果
+    - 验证标准：与参考结果逐元素完全一致
+
+2. 传入 pertoken_scale
+    - 先执行 INT8 × INT8 → INT32 矩阵乘法
+    - 再依次乘以 per-channel scale[N] 和 per-token pertoken_scale[M]
+    - 输出：BF16
+    - 验证标准：绝对误差和相对误差均满足题目要求
+
+
+## 性能测试结果
+
+> 如图所示
+
+## 优化思路说明
+
+算子采用 Cube-Vector 分工：
+
+- Cube 核使用 AscendC Matmul 高阶 API 执行 INT8 矩阵乘法，累加结果保持为 INT32，确保整数路径精确。
+- 权重 x2 以 FRACTAL_NZ 格式交由 Cube Matmul 接口处理。
+- BF16 路径将 INT32 中间结果存入 workspace，再由 Vector 侧按列加载 scale、按行加载 pertoken_scale，完成反量化和 BF16 转换。
+- Vector 后处理采用固定 256 元素分块，避免大 N 情况下 UB 占用过高。
+- Host 侧按实际输入 shape 生成 tiling，并支持 M 非 32 倍数的尾部场景。
+
+## 当前性能瓶颈分析
+
+当前版本为了保证 FRACTAL_NZ 权重访问的正确性和实现稳定性，Matmul 路径采用单核执行。因此主要瓶颈是：
+
+- 大尺寸 M/K/N 下 Cube 计算未充分利用多核。
+- BF16 模式需要额外写入并读取 INT32 workspace，带来 GM 访存开销。
+- BF16 后处理按行、按 256 列分块执行，规模较大时 Vector 侧处理与访存会增加耗时。
+
+## 后续优化方案
+
+- 基于 FRACTAL_NZ 的物理偏移规则实现多核 M/N 切分，使多个 Cube 核并行计算。
+- 将 Matmul 输出直接送入 Vector 侧，融合 INT32→FP32、双 scale 相乘和 BF16 转换，减少 workspace 往返。
+- 使用双缓冲实现 Cube 计算、GM 搬运和 Vector 反量化流水并行。
+- 对 M=1、M=50 等小 M 推理场景采用 N 维切分；对大 M 场景采用 M/N 二维切分，提高核利用率。
