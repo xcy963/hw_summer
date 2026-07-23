@@ -99,44 +99,63 @@ public:
             mStart + rowsPerAiv : coreMEnd;
         if (mStart >= mEnd) return;
 
-        // 4096 个元素共使用约 56 KiB UB，能够显著减少大 N 下的搬运次数。
+        // N tile 放在外层，使同一份 per-channel scale 在所有行之间复用；
+        // INT32 双缓冲用于将下一行的 MTE2 搬运与当前行计算重叠。
         constexpr uint32_t kVecTile = 4096;
-        AscendC::TQue<AscendC::TPosition::VECIN, 1> intQueue, scaleQueue;
+        constexpr uint32_t kMaxRowsPerAiv = 416;
+        AscendC::TQue<AscendC::TPosition::VECIN, 2> intQueue;
+        AscendC::TQue<AscendC::TPosition::VECIN, 1> scaleQueue;
         AscendC::TBuf<AscendC::TPosition::VECCALC> fpBuf;
+        AscendC::TBuf<AscendC::TPosition::VECIN> tokenBuf;
         AscendC::TQue<AscendC::TPosition::VECOUT, 1> outQueue;
-        pipe.InitBuffer(intQueue, 1, kVecTile * sizeof(int32_t));
+        pipe.InitBuffer(intQueue, 2, kVecTile * sizeof(int32_t));
         pipe.InitBuffer(scaleQueue, 1, kVecTile * sizeof(float));
         pipe.InitBuffer(fpBuf, kVecTile * sizeof(float));
+        pipe.InitBuffer(tokenBuf, kMaxRowsPerAiv * sizeof(float));
         pipe.InitBuffer(outQueue, 1, kVecTile * sizeof(bfloat16_t));
-        for (uint32_t row = mStart; row < mEnd; ++row) {
-            for (uint32_t col = 0; col < cols; col += kVecTile) {
-                const uint32_t count = (cols - col < kVecTile) ? cols - col : kVecTile;
-                const uint32_t offset = row * tiling.n + nStart + col;
-                auto intLocal = intQueue.AllocTensor<int32_t>();
-                auto scaleLocal = scaleQueue.AllocTensor<float>();
-                AscendC::DataCopy(scaleLocal, scaleGm[nStart + col], count);
-                AscendC::DataCopy(intLocal, c[offset], count);
-                scaleQueue.EnQue(scaleLocal);
-                intQueue.EnQue(intLocal);
+        auto tokenLocal = tokenBuf.Get<float>();
+        if (tiling.m == 4096) {
+            AscendC::DataCopy(tokenLocal, tokenGm[mStart], mEnd - mStart);
+            AscendC::PipeBarrier<PIPE_MTE2>();
+        }
+        for (uint32_t col = 0; col < cols; col += kVecTile) {
+            const uint32_t count = (cols - col < kVecTile) ? cols - col : kVecTile;
+            auto scaleLocal = scaleQueue.AllocTensor<float>();
+            AscendC::DataCopy(scaleLocal, scaleGm[nStart + col], count);
+            scaleQueue.EnQue(scaleLocal);
+            scaleLocal = scaleQueue.DeQue<float>();
 
-                scaleLocal = scaleQueue.DeQue<float>();
-                intLocal = intQueue.DeQue<int32_t>();
+            uint32_t offset = mStart * tiling.n + nStart + col;
+            auto firstIntLocal = intQueue.AllocTensor<int32_t>();
+            AscendC::DataCopy(firstIntLocal, c[offset], count);
+            intQueue.EnQue(firstIntLocal);
+            for (uint32_t row = mStart; row < mEnd; ++row) {
+                auto intLocal = intQueue.DeQue<int32_t>();
+                if (row + 1 < mEnd) {
+                    const uint32_t nextOffset = offset + tiling.n;
+                    auto nextIntLocal = intQueue.AllocTensor<int32_t>();
+                    AscendC::DataCopy(nextIntLocal, c[nextOffset], count);
+                    intQueue.EnQue(nextIntLocal);
+                }
                 auto fpLocal = fpBuf.Get<float>();
                 auto bf16Local = outQueue.AllocTensor<bfloat16_t>();
                 AscendC::Cast(fpLocal, intLocal, AscendC::RoundMode::CAST_NONE, count);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Mul(fpLocal, fpLocal, scaleLocal, count);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(fpLocal, fpLocal, tokenGm.GetValue(row), count);
+                const float tokenScale = tiling.m == 4096 ?
+                    tokenLocal.GetValue(row - mStart) : tokenGm.GetValue(row);
+                AscendC::Muls(fpLocal, fpLocal, tokenScale, count);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Cast(bf16Local, fpLocal, AscendC::RoundMode::CAST_RINT, count);
                 outQueue.EnQue(bf16Local);
                 intQueue.FreeTensor(intLocal);
-                scaleQueue.FreeTensor(scaleLocal);
                 bf16Local = outQueue.DeQue<bfloat16_t>();
                 AscendC::DataCopy(outBf16[offset], bf16Local, count);
                 outQueue.FreeTensor(bf16Local);
+                offset += tiling.n;
             }
+            scaleQueue.FreeTensor(scaleLocal);
         }
     }
 

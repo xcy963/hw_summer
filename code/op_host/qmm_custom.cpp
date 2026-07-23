@@ -60,9 +60,16 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context)
     uint32_t nDim = 1;
     if (m64 <= 64) {
         nDim = std::min(coreLimit, ceilDiv(static_cast<uint32_t>(n64), 256U));
+    } else if (perToken != nullptr && m64 == 4096 && k64 == 4096 && n64 == 4096) {
+        // 该 BF16 shape 的 Vector 后处理仍是主瓶颈。10x2 让每个 AIV 的
+        // 行循环减半，同时保持 20 个 AIC 和 40 个 AIV 全部工作。
+        mDim = std::min(10U, coreLimit);
+        nDim = std::min(2U, coreLimit / mDim);
     } else {
-        mDim = std::min(4U, coreLimit);
-        nDim = std::min(5U, coreLimit / mDim);
+        // 其余大 M shape 使用 5x4；N=6144 和 K=12288 下继续增加 M 切分
+        // 会显著降低 Cube 效率，无法抵消 Vector 侧收益。
+        mDim = std::min(5U, coreLimit);
+        nDim = std::min(4U, coreLimit / mDim);
     }
     const uint32_t singleM = alignUp(
         ceilDiv(static_cast<uint32_t>(m64), mDim), 16U);
