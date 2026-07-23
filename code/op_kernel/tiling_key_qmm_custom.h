@@ -1,4 +1,10 @@
-// TilingKey模板定义的头文件
+/*
+ * 编译期模板选择，不是运行时 shape 分支。
+ *
+ * DT_X1 目前只生成 INT8 实例；MIX_AIC_1_2 表示一个 Cube(AIC) 配两个
+ * Vector(AIV)。因此 Host 启动 20 个 AIC 时，BF16 模式会有 40 个 AIV
+ * 参与反量化。INT32 模式仍启动混合 kernel，但 AIV 会在 Dequantize 中返回。
+ */
 #pragma once
 
 #include "ascendc/host_api/tiling/template_argument.h"
